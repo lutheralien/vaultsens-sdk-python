@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+import time
+from typing import Any, Callable, Dict, Optional
 
 import requests
 
@@ -34,6 +35,8 @@ def _resolve_error_code(status: int, message: str) -> str:
         return "UNAUTHORIZED"
     if status == 404:
         return "NOT_FOUND"
+    if status == 409:
+        return "CONFLICT"
     return "UNKNOWN"
 
 
@@ -62,6 +65,7 @@ class VaultSensError(Exception):
         INVALID_OTP              – 400: bad/expired verification code
         UNAUTHORIZED             – 401
         NOT_FOUND                – 404
+        CONFLICT                 – 409: e.g. another import is already in progress
         UNKNOWN                  – anything else
     """
 
@@ -190,6 +194,86 @@ class VaultSensClient:
 
     def get_metrics(self) -> Any:
         return self._request("GET", "/api/v1/metrics")
+
+    # ---- Imports (migrate from S3-compatible storage or Cloudinary) ----
+
+    def create_import(
+        self,
+        source: Dict[str, Any],
+        credentials: Dict[str, str],
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        """Start importing files into VaultSens. The API tests the credentials first.
+
+        S3-compatible: ``source={"type": "s3", "bucket": "...", "region": "...", "endpoint": "...", "prefix": "..."}``
+        with ``credentials={"accessKeyId": "...", "secretAccessKey": "..."}``.
+        Cloudinary: ``source={"type": "cloudinary", "cloudName": "..."}`` with
+        ``credentials={"apiKey": "...", "apiSecret": "..."}``.
+        ``options``: ``compression`` (default ``"none"``), ``preserveFolders`` (default ``True``), ``targetFolderId``.
+        Only one import per workspace can be active; otherwise a ``CONFLICT`` error is raised.
+        """
+        body: Dict[str, Any] = {"source": source, "credentials": credentials}
+        if options:
+            body["options"] = options
+        return self._request("POST", "/api/v1/imports", json=body)
+
+    def list_imports(self) -> Any:
+        return self._request("GET", "/api/v1/imports")
+
+    def get_import(self, import_id: str) -> Any:
+        return self._request("GET", f"/api/v1/imports/{import_id}")
+
+    def cancel_import(self, import_id: str) -> Any:
+        """Cancel a queued, running or paused import. Its stored source credentials are deleted."""
+        return self._request("POST", f"/api/v1/imports/{import_id}/cancel")
+
+    def resume_import(self, import_id: str) -> Any:
+        """Resume a paused import, e.g. after upgrading the plan whose limit paused it."""
+        return self._request("POST", f"/api/v1/imports/{import_id}/resume")
+
+    def list_import_items(
+        self,
+        import_id: str,
+        status: Optional[str] = None,
+        page: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> Any:
+        """Per-file results. ``status`` is one of ``"pending"``, ``"imported"``, ``"failed"``."""
+        params: Dict[str, Any] = {}
+        if status:
+            params["status"] = status
+        if page:
+            params["page"] = page
+        if limit:
+            params["limit"] = limit
+        return self._request("GET", f"/api/v1/imports/{import_id}/items", params=params)
+
+    def get_import_mapping(self, import_id: str) -> Any:
+        """Old URL -> new URL for every imported file: ``[{"sourceId", "oldUrls", "newUrl", "fileId"}]``."""
+        return self._request("GET", f"/api/v1/imports/{import_id}/mapping", params={"format": "json"})
+
+    def get_import_mapping_csv(self, import_id: str) -> str:
+        """The same mapping as CSV text (source_id,old_url,new_url,file_id), one row per old URL."""
+        return self._request("GET", f"/api/v1/imports/{import_id}/mapping")
+
+    def wait_for_import(
+        self,
+        import_id: str,
+        interval: float = 2.0,
+        timeout: Optional[float] = None,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Poll until the import stops running (completed, failed, cancelled or paused) and return it."""
+        started = time.monotonic()
+        while True:
+            job = self.get_import(import_id)["data"]
+            if on_progress:
+                on_progress(job)
+            if job["status"] not in ("queued", "running"):
+                return job
+            if timeout is not None and time.monotonic() - started > timeout:
+                raise VaultSensError(f"Import {import_id} is still {job['status']} after {timeout}s", 408)
+            time.sleep(interval)
 
     def build_file_url(self, file_id: str, **options: Any) -> str:
         url = f"{self.base_url}/api/v1/files/{file_id}"
