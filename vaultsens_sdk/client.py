@@ -1,9 +1,24 @@
 from __future__ import annotations
 
+import mimetypes
+import os
+import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import requests
+
+# Files larger than this are uploaded in parts automatically (the single-request limit is 50 MB).
+CHUNKED_UPLOAD_THRESHOLD = 45 * 1024 * 1024
+# A 16 MB part needs longer than a normal request on a slow connection.
+_PART_TIMEOUT = 120
+
+
+def _file_part(file_path: str) -> tuple:
+    """A multipart file entry with its type. Without one, the file is sent as text/plain and the API
+    rejects any binary file (image, PDF, ...) as a type mismatch."""
+    filename = os.path.basename(file_path)
+    return (filename, open(file_path, "rb"), mimetypes.guess_type(filename)[0] or "application/octet-stream")
 
 
 def _resolve_error_code(status: int, message: str) -> str:
@@ -102,9 +117,10 @@ class VaultSensClient:
             "x-api-secret": self.api_secret,
         }
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+    def _request(self, method: str, path: str, extra_headers: Optional[Dict[str, str]] = None, timeout: Optional[int] = None, **kwargs: Any) -> Any:
         url = f"{self.base_url}{path}"
-        response = requests.request(method, url, headers=self._headers(), timeout=self.timeout, **kwargs)
+        headers = {**self._headers(), **(extra_headers or {})}
+        response = requests.request(method, url, headers=headers, timeout=timeout or self.timeout, **kwargs)
         try:
             payload = response.json()
         except ValueError:
@@ -116,8 +132,19 @@ class VaultSensClient:
 
         return payload
 
-    def upload_file(self, file_path: str, name: Optional[str] = None, compression: Optional[str] = None, folder_id: Optional[str] = None) -> Any:
-        files = {"file": open(file_path, "rb")}
+    def upload_file(
+        self,
+        file_path: str,
+        name: Optional[str] = None,
+        compression: Optional[str] = None,
+        folder_id: Optional[str] = None,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+    ) -> Any:
+        """Upload one file. Files over 45 MB are sent in parts automatically, so files up to your plan's
+        limit work. ``on_progress(uploaded_bytes, total_bytes)`` is called as large files upload."""
+        if os.path.getsize(file_path) > CHUNKED_UPLOAD_THRESHOLD:
+            return self.upload_large_file(file_path, name=name, compression=compression, folder_id=folder_id, on_progress=on_progress)
+        files = {"file": _file_part(file_path)}
         data: Dict[str, Any] = {}
         if name:
             data["name"] = name
@@ -128,10 +155,92 @@ class VaultSensClient:
         try:
             return self._request("POST", "/api/v1/files/upload", files=files, data=data)
         finally:
-            files["file"].close()
+            files["file"][1].close()
+
+    def upload_large_file(
+        self,
+        file_path: str,
+        name: Optional[str] = None,
+        compression: Optional[str] = None,
+        folder_id: Optional[str] = None,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+    ) -> Any:
+        """Upload a file in parts (any size up to your plan's limit). Each part is retried up to 3 times on
+        network or server errors. If the upload fails, its parts are deleted on the server."""
+        size = os.path.getsize(file_path)
+        filename = os.path.basename(file_path)
+        ext = os.path.splitext(filename)[1]
+        # Same rule as single uploads: a custom name without an extension keeps the original one.
+        final_name = (name if os.path.splitext(name)[1] else f"{name}{ext}") if name else filename
+        mime_type = mimetypes.guess_type(filename)[0]
+        session = self.start_upload(final_name, size, mime_type=mime_type, folder_id=folder_id, compression=compression)["data"]
+        try:
+            uploaded = 0
+            with open(file_path, "rb") as fh:
+                for n in range(1, session["totalParts"] + 1):
+                    data = fh.read(session["partSize"])
+                    for attempt in range(1, 4):
+                        try:
+                            self.upload_part(session["id"], n, data)
+                            break
+                        except (requests.RequestException, VaultSensError) as exc:
+                            retryable = not isinstance(exc, VaultSensError) or exc.status >= 500 or exc.status == 429
+                            if attempt == 3 or not retryable:
+                                raise
+                            time.sleep(attempt)
+                    uploaded += len(data)
+                    if on_progress:
+                        on_progress(uploaded, size)
+            return self.complete_upload(session["id"])
+        except Exception:
+            try:
+                self.abort_upload(session["id"])
+            except Exception:
+                pass
+            raise
+
+    def start_upload(
+        self,
+        filename: str,
+        size: int,
+        mime_type: Optional[str] = None,
+        folder_id: Optional[str] = None,
+        compression: Optional[str] = None,
+    ) -> Any:
+        """Low-level chunked upload: start a session. Most apps should use upload_file."""
+        body: Dict[str, Any] = {"filename": filename, "size": size}
+        if mime_type:
+            body["mimeType"] = mime_type
+        if folder_id:
+            body["folderId"] = folder_id
+        if compression is not None:
+            body["compression"] = compression
+        return self._request("POST", "/api/v1/uploads", json=body)
+
+    def upload_part(self, upload_id: str, part_number: int, data: bytes) -> Any:
+        """Send part ``part_number`` (1-based). Every part is ``partSize`` bytes except the last."""
+        return self._request(
+            "PUT",
+            f"/api/v1/uploads/{upload_id}/parts/{part_number}",
+            data=data,
+            extra_headers={"Content-Type": "application/octet-stream"},
+            timeout=max(self.timeout, _PART_TIMEOUT),
+        )
+
+    def get_upload(self, upload_id: str) -> Any:
+        """Status of a chunked upload, including ``receivedParts`` (to resume after an interruption)."""
+        return self._request("GET", f"/api/v1/uploads/{upload_id}")
+
+    def complete_upload(self, upload_id: str) -> Any:
+        """Join the parts and store the file. Safe to retry; returns the same file record as upload_file."""
+        return self._request("POST", f"/api/v1/uploads/{upload_id}/complete", timeout=max(self.timeout, _PART_TIMEOUT))
+
+    def abort_upload(self, upload_id: str) -> Any:
+        """Cancel a chunked upload and delete its parts."""
+        return self._request("DELETE", f"/api/v1/uploads/{upload_id}")
 
     def upload_files(self, file_paths: list[str], name: Optional[str] = None, compression: Optional[str] = None, folder_id: Optional[str] = None) -> Any:
-        files = [("files", open(path, "rb")) for path in file_paths]
+        files = [("files", _file_part(path)) for path in file_paths]
         data: Dict[str, Any] = {}
         if name:
             data["name"] = name
@@ -142,8 +251,8 @@ class VaultSensClient:
         try:
             return self._request("POST", "/api/v1/files/upload", files=files, data=data)
         finally:
-            for _, fh in files:
-                fh.close()
+            for _, part in files:
+                part[1].close()
 
     def list_files(self, folder_id: Optional[str] = None) -> Any:
         path = f"/api/v1/files?folderId={folder_id}" if folder_id else "/api/v1/files"
@@ -174,7 +283,7 @@ class VaultSensClient:
         name: Optional[str] = None,
         compression: Optional[str] = None,
     ) -> Any:
-        files = {"file": open(file_path, "rb")}
+        files = {"file": _file_part(file_path)}
         data: Dict[str, Any] = {}
         if name:
             data["name"] = name
@@ -183,7 +292,7 @@ class VaultSensClient:
         try:
             return self._request("PUT", f"/api/v1/files/{file_id}", files=files, data=data)
         finally:
-            files["file"].close()
+            files["file"][1].close()
 
     def delete_file(self, file_id: str) -> Any:
         return self._request("DELETE", f"/api/v1/files/{file_id}")

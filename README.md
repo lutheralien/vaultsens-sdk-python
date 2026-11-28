@@ -41,7 +41,7 @@ print(result["data"]["url"])   # public URL
 
 ### Files
 
-#### `upload_file(file_path, name=None, compression=None, folder_id=None)`
+#### `upload_file(file_path, name=None, compression=None, folder_id=None, on_progress=None)`
 
 Upload a single file.
 
@@ -62,6 +62,24 @@ result = client.upload_file(
 | `name` | `str?` | Display name stored with the file |
 | `compression` | `str?` | Server-side compression: `'none'` \| `'low'` \| `'medium'` \| `'high'`. Must be allowed by your plan |
 | `folder_id` | `str?` | ID of the folder to place the file in. Omit for root |
+
+#### Large files
+
+Files over 45 MB (`CHUNKED_UPLOAD_THRESHOLD`) are uploaded in parts automatically, so files up to your
+plan's limit work (for example 200 MB on Business) without any change to your code. Pass `on_progress`
+to follow the upload:
+
+```python
+client.upload_file(
+    "./launch.mp4",
+    on_progress=lambda uploaded, total: print(f"{uploaded * 100 // total}%"),
+)
+```
+
+Each part is retried up to 3 times on network or server errors. If the upload fails, its parts are
+deleted on the server. For custom flows the low-level calls are available: `start_upload(filename, size, mime_type=None, folder_id=None, compression=None)`,
+`upload_part(upload_id, part_number, data)`, `get_upload(upload_id)` (shows `receivedParts`),
+`complete_upload(upload_id)` and `abort_upload(upload_id)`.
 
 #### `upload_files(file_paths, name=None, compression=None, folder_id=None)`
 
