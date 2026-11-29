@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vaultsens-sdk"
-version = "0.1.8"
+version = "0.1.11"
 description = "VaultSens SDK for API key uploads and file management"
 readme = "README.md"
 requires-python = ">=3.9"
