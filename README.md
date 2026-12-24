@@ -240,3 +240,5 @@ MIT
 # Private media
 
 Uploads are public by default. Pass `visibility="private"` to `upload_file`, `upload_files`, or `start_upload` to make them private from creation. Use `set_file_visibility(file_id, "private")` for an existing file, then `create_playback_grant(file_id, 900)` on a trusted server for a temporary browser URL. For HLS, upload every asset privately, call `create_media_package(entrypoint, files)`, then `create_media_package_playback_grant(package_id, 900)`. `set_media_package_visibility` and `delete_media_package` manage the package lifecycle. Keep API credentials on the server.
+
+For `.m4s` segments, pass `mime_type="video/mp4"` to `upload_file` or `upload_large_file`.
