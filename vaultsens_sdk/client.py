@@ -139,11 +139,12 @@ class VaultSensClient:
         compression: Optional[str] = None,
         folder_id: Optional[str] = None,
         on_progress: Optional[Callable[[int, int], None]] = None,
+        visibility: str = "public",
     ) -> Any:
         """Upload one file. Files over 45 MB are sent in parts automatically, so files up to your plan's
         limit work. ``on_progress(uploaded_bytes, total_bytes)`` is called as large files upload."""
         if os.path.getsize(file_path) > CHUNKED_UPLOAD_THRESHOLD:
-            return self.upload_large_file(file_path, name=name, compression=compression, folder_id=folder_id, on_progress=on_progress)
+            return self.upload_large_file(file_path, name=name, compression=compression, folder_id=folder_id, on_progress=on_progress, visibility=visibility)
         files = {"file": _file_part(file_path)}
         data: Dict[str, Any] = {}
         if name:
@@ -152,6 +153,7 @@ class VaultSensClient:
             data["compression"] = compression
         if folder_id is not None:
             data["folderId"] = folder_id
+        data["visibility"] = visibility
         try:
             return self._request("POST", "/api/v1/files/upload", files=files, data=data)
         finally:
@@ -164,6 +166,7 @@ class VaultSensClient:
         compression: Optional[str] = None,
         folder_id: Optional[str] = None,
         on_progress: Optional[Callable[[int, int], None]] = None,
+        visibility: str = "public",
     ) -> Any:
         """Upload a file in parts (any size up to your plan's limit). Each part is retried up to 3 times on
         network or server errors. If the upload fails, its parts are deleted on the server."""
@@ -173,7 +176,7 @@ class VaultSensClient:
         # Same rule as single uploads: a custom name without an extension keeps the original one.
         final_name = (name if os.path.splitext(name)[1] else f"{name}{ext}") if name else filename
         mime_type = mimetypes.guess_type(filename)[0]
-        session = self.start_upload(final_name, size, mime_type=mime_type, folder_id=folder_id, compression=compression)["data"]
+        session = self.start_upload(final_name, size, mime_type=mime_type, folder_id=folder_id, compression=compression, visibility=visibility)["data"]
         try:
             uploaded = 0
             with open(file_path, "rb") as fh:
@@ -206,6 +209,7 @@ class VaultSensClient:
         mime_type: Optional[str] = None,
         folder_id: Optional[str] = None,
         compression: Optional[str] = None,
+        visibility: str = "public",
     ) -> Any:
         """Low-level chunked upload: start a session. Most apps should use upload_file."""
         body: Dict[str, Any] = {"filename": filename, "size": size}
@@ -215,6 +219,7 @@ class VaultSensClient:
             body["folderId"] = folder_id
         if compression is not None:
             body["compression"] = compression
+        body["visibility"] = visibility
         return self._request("POST", "/api/v1/uploads", json=body)
 
     def upload_part(self, upload_id: str, part_number: int, data: bytes) -> Any:
@@ -239,7 +244,7 @@ class VaultSensClient:
         """Cancel a chunked upload and delete its parts."""
         return self._request("DELETE", f"/api/v1/uploads/{upload_id}")
 
-    def upload_files(self, file_paths: list[str], name: Optional[str] = None, compression: Optional[str] = None, folder_id: Optional[str] = None) -> Any:
+    def upload_files(self, file_paths: list[str], name: Optional[str] = None, compression: Optional[str] = None, folder_id: Optional[str] = None, visibility: str = "public") -> Any:
         files = [("files", _file_part(path)) for path in file_paths]
         data: Dict[str, Any] = {}
         if name:
@@ -248,6 +253,7 @@ class VaultSensClient:
             data["compression"] = compression
         if folder_id is not None:
             data["folderId"] = folder_id
+        data["visibility"] = visibility
         try:
             return self._request("POST", "/api/v1/files/upload", files=files, data=data)
         finally:
@@ -275,6 +281,21 @@ class VaultSensClient:
 
     def get_file_metadata(self, file_id: str) -> Any:
         return self._request("GET", f"/api/v1/files/metadata/{file_id}")
+
+    def set_file_visibility(self, file_id: str, visibility: str) -> Any:
+        return self._request("PATCH", f"/api/v1/files/{file_id}/visibility", json={"visibility": visibility})
+
+    def create_playback_grant(self, file_id: str, expires_in_seconds: int = 900) -> Any:
+        return self._request("POST", f"/api/v1/files/{file_id}/playback-grants", json={"expiresInSeconds": expires_in_seconds})
+
+    def create_media_package(self, entrypoint: str, files: list[dict[str, str]]) -> Any:
+        return self._request("POST", "/api/v1/media/packages", json={"entrypoint": entrypoint, "files": files})
+
+    def set_media_package_visibility(self, package_id: str, visibility: str) -> Any:
+        return self._request("PATCH", f"/api/v1/media/packages/{package_id}/visibility", json={"visibility": visibility})
+
+    def create_media_package_playback_grant(self, package_id: str, expires_in_seconds: int = 900) -> Any:
+        return self._request("POST", f"/api/v1/media/packages/{package_id}/playback-grants", json={"expiresInSeconds": expires_in_seconds})
 
     def update_file(
         self,
