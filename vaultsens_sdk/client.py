@@ -294,6 +294,9 @@ class VaultSensClient:
     def set_media_package_visibility(self, package_id: str, visibility: str) -> Any:
         return self._request("PATCH", f"/api/v1/media/packages/{package_id}/visibility", json={"visibility": visibility})
 
+    def delete_media_package(self, package_id: str) -> Any:
+        return self._request("DELETE", f"/api/v1/media/packages/{package_id}")
+
     def create_media_package_playback_grant(self, package_id: str, expires_in_seconds: int = 900) -> Any:
         return self._request("POST", f"/api/v1/media/packages/{package_id}/playback-grants", json={"expiresInSeconds": expires_in_seconds})
 
