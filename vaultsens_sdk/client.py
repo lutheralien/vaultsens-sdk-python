@@ -14,11 +14,11 @@ CHUNKED_UPLOAD_THRESHOLD = 45 * 1024 * 1024
 _PART_TIMEOUT = 120
 
 
-def _file_part(file_path: str) -> tuple:
+def _file_part(file_path: str, mime_type: Optional[str] = None) -> tuple:
     """A multipart file entry with its type. Without one, the file is sent as text/plain and the API
     rejects any binary file (image, PDF, ...) as a type mismatch."""
     filename = os.path.basename(file_path)
-    return (filename, open(file_path, "rb"), mimetypes.guess_type(filename)[0] or "application/octet-stream")
+    return (filename, open(file_path, "rb"), mime_type or mimetypes.guess_type(filename)[0] or "application/octet-stream")
 
 
 def _resolve_error_code(status: int, message: str) -> str:
@@ -140,12 +140,13 @@ class VaultSensClient:
         folder_id: Optional[str] = None,
         on_progress: Optional[Callable[[int, int], None]] = None,
         visibility: str = "public",
+        mime_type: Optional[str] = None,
     ) -> Any:
         """Upload one file. Files over 45 MB are sent in parts automatically, so files up to your plan's
         limit work. ``on_progress(uploaded_bytes, total_bytes)`` is called as large files upload."""
         if os.path.getsize(file_path) > CHUNKED_UPLOAD_THRESHOLD:
-            return self.upload_large_file(file_path, name=name, compression=compression, folder_id=folder_id, on_progress=on_progress, visibility=visibility)
-        files = {"file": _file_part(file_path)}
+            return self.upload_large_file(file_path, name=name, compression=compression, folder_id=folder_id, on_progress=on_progress, visibility=visibility, mime_type=mime_type)
+        files = {"file": _file_part(file_path, mime_type)}
         data: Dict[str, Any] = {}
         if name:
             data["name"] = name
@@ -167,6 +168,7 @@ class VaultSensClient:
         folder_id: Optional[str] = None,
         on_progress: Optional[Callable[[int, int], None]] = None,
         visibility: str = "public",
+        mime_type: Optional[str] = None,
     ) -> Any:
         """Upload a file in parts (any size up to your plan's limit). Each part is retried up to 3 times on
         network or server errors. If the upload fails, its parts are deleted on the server."""
@@ -175,7 +177,7 @@ class VaultSensClient:
         ext = os.path.splitext(filename)[1]
         # Same rule as single uploads: a custom name without an extension keeps the original one.
         final_name = (name if os.path.splitext(name)[1] else f"{name}{ext}") if name else filename
-        mime_type = mimetypes.guess_type(filename)[0]
+        mime_type = mime_type or mimetypes.guess_type(filename)[0]
         session = self.start_upload(final_name, size, mime_type=mime_type, folder_id=folder_id, compression=compression, visibility=visibility)["data"]
         try:
             uploaded = 0
