@@ -238,9 +238,59 @@ class VaultSensClient:
         """Status of a chunked upload, including ``receivedParts`` (to resume after an interruption)."""
         return self._request("GET", f"/api/v1/uploads/{upload_id}")
 
-    def complete_upload(self, upload_id: str) -> Any:
-        """Join the parts and store the file. Safe to retry; returns the same file record as upload_file."""
-        return self._request("POST", f"/api/v1/uploads/{upload_id}/complete", timeout=max(self.timeout, _PART_TIMEOUT))
+    def complete_upload(self, upload_id: str, poll_interval: float = 3.0, wait_timeout: float = 6 * 3600) -> Any:
+        """Join the parts and store the file. Safe to retry; returns the same file record as upload_file.
+
+        Large files are finished in the background: the API answers 202 and this method waits, checking
+        the upload every ``poll_interval`` seconds (up to ``wait_timeout``), until the file is ready.
+        """
+        deadline = time.monotonic() + wait_timeout
+
+        def call_complete() -> Any:
+            # Returns the response with the file, or None while the server is still working on it.
+            try:
+                result = self._request("POST", f"/api/v1/uploads/{upload_id}/complete", timeout=max(self.timeout, _PART_TIMEOUT))
+            except VaultSensError as error:
+                # A proxy timeout: the server may still be finishing the file.
+                if error.status in (408, 502, 503, 504, 524):
+                    return None
+                raise
+            except requests.exceptions.RequestException:
+                return None  # dropped connection or client timeout; check the upload instead
+            data = result.get("data") if isinstance(result, dict) else None
+            if isinstance(data, dict) and data.get("status") == "completing" and "totalParts" in data:
+                return None  # 202
+            return result
+
+        resumes = 0
+        done = call_complete()
+        while done is None:
+            if time.monotonic() > deadline:
+                raise VaultSensError("Timed out waiting for the upload to finish", 408)
+            time.sleep(poll_interval)
+            try:
+                session = self.get_upload(upload_id)["data"]
+            except VaultSensError as error:
+                if error.status >= 500 or error.status == 408:
+                    continue
+                raise
+            except requests.exceptions.RequestException:
+                continue
+            status = session.get("status")
+            err = session.get("error") or {}
+            if status == "completed" and session.get("file"):
+                return {"status": 200, "message": "File uploaded successfully", "data": session["file"]}
+            if status == "completed":
+                done = call_complete()  # older API: ask for the file again
+            elif status in ("failed", "aborted"):
+                raise VaultSensError(err.get("message") or f"Upload {status}", err.get("status") or 410, session)
+            elif status == "open":
+                # Completing was interrupted (e.g. a server restart) or parts are missing.
+                if err.get("status") == 400 or resumes >= 5:
+                    raise VaultSensError(err.get("message") or "The upload could not be completed", err.get("status") or 500, session)
+                resumes += 1
+                done = call_complete()  # resumes where it stopped
+        return done
 
     def abort_upload(self, upload_id: str) -> Any:
         """Cancel a chunked upload and delete its parts."""

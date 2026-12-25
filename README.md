@@ -81,6 +81,10 @@ deleted on the server. For custom flows the low-level calls are available: `star
 `upload_part(upload_id, part_number, data)`, `get_upload(upload_id)` (shows `receivedParts`),
 `complete_upload(upload_id)` and `abort_upload(upload_id)`.
 
+Very large files are joined and stored in the background: the API answers `202` to the complete call, and
+`complete_upload` (and `upload_file`/`upload_large_file`) wait for the file, checking every 3 seconds, so you
+still get the file record back. Tune it with `complete_upload(upload_id, poll_interval=3.0, wait_timeout=21600)`.
+
 #### `upload_files(file_paths, name=None, compression=None, folder_id=None)`
 
 Upload multiple files in one request. Accepts the same parameters as `upload_file`.
